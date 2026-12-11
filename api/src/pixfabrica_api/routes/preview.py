@@ -25,9 +25,7 @@ from typing import Any
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from uvicorn.protocols.utils import ClientDisconnected
 
-from pixfabrica_api.gl_policy import gl_graph_violation
-from pixfabrica_api.license_policy import license_graph_violation
-from pixfabrica_api.plugin_registry import ensure_plugins_registered
+from pixfabrica_api.graph_admission import admit_render_job
 from pixfabrica_api.preview_runtime import (
     PrepareOptions,
     prepare_compositor,
@@ -36,11 +34,8 @@ from pixfabrica_api.preview_runtime import (
     render_preview_frame,
     skia_surface_rgba_bytes,
 )
-from pixfabrica_api.project_limits import graph_policy_violation
 from pixfabrica_api.server_config import MAX_PREVIEW_LONG_SIDE
 from pixfabrica_core.audio.timeline_store import TimelineMemoryStore
-from pixfabrica_core.clips import RenderJob
-from pixfabrica_core.composition.unknown import UnknownClip
 from pixfabrica_core.prepare_diagnostics import prepare_warnings_event
 from pixfabrica_core.preview_dims import preview_dimensions
 from pixfabrica_core.preview_invalidation import (
@@ -58,15 +53,6 @@ router = APIRouter(tags=["preview"])
 
 def _graph_hash(graph_data: dict[str, Any]) -> str:
     return hashlib.md5(json.dumps(graph_data, sort_keys=True).encode()).hexdigest()
-
-
-def _unknown_clip_types(job: RenderJob) -> list[str]:
-    unknown: list[str] = []
-    for track in job.tracks:
-        for clip in track.clips:
-            if isinstance(clip, UnknownClip):
-                unknown.append(clip.raw_clip_type or "<missing clip_type>")
-    return unknown
 
 
 # Backwards-compatible aliases for tests / clip preview route.
@@ -104,29 +90,11 @@ async def preview_ws(websocket: WebSocket) -> None:
                 if not graph_data:
                     await websocket.send_text(json.dumps({"error": "graph_required"}))
                     continue
-                ensure_plugins_registered()
-                limit_err = graph_policy_violation(graph_data)
-                if limit_err:
-                    await websocket.send_text(json.dumps({"error": limit_err}))
+                admission = admit_render_job(graph_data)
+                if not admission.ok or admission.job is None:
+                    await websocket.send_text(json.dumps({"error": admission.ws_error}))
                     continue
-                gl_err = gl_graph_violation(graph_data)
-                if gl_err:
-                    await websocket.send_text(json.dumps({"error": gl_err}))
-                    continue
-                license_err = license_graph_violation(graph_data)
-                if license_err:
-                    await websocket.send_text(json.dumps({"error": license_err}))
-                    continue
-                try:
-                    job = RenderJob.model_validate(graph_data)
-                except Exception as exc:
-                    await websocket.send_text(json.dumps({"error": str(exc)}))
-                    continue
-                unknown_types = _unknown_clip_types(job)
-                if unknown_types:
-                    err = f"unknown clip type(s): {', '.join(sorted(set(unknown_types)))}"
-                    await websocket.send_text(json.dumps({"error": err}))
-                    continue
+                job = admission.job
                 snap_w, snap_h = int(job.width), int(job.height)
                 snap_compositor: Compositor | None = None
                 try:
@@ -167,51 +135,16 @@ async def preview_ws(websocket: WebSocket) -> None:
                 force_reprepare = bool(msg.get("reprepare", False))
 
                 if graph_changed or force_reprepare:
-                    ensure_plugins_registered()
-                    limit_err = graph_policy_violation(graph_data)
-                    if limit_err:
-                        log.warning("preview: policy limit — %s", limit_err.get("detail"))
-                        await websocket.send_text(json.dumps({"error": limit_err}))
+                    admission = admit_render_job(graph_data)
+                    if not admission.ok or admission.job is None:
+                        log.warning("preview: admission rejected - %s", admission.error_detail)
+                        await websocket.send_text(json.dumps({"error": admission.ws_error}))
                         await release_compositor(compositor)
                         compositor = None
                         last_graph_hash = None
                         last_audio_hash = None
                         continue
-                    gl_err = gl_graph_violation(graph_data)
-                    if gl_err:
-                        log.warning("preview: gl unavailable — %s", gl_err.get("detail"))
-                        await websocket.send_text(json.dumps({"error": gl_err}))
-                        await release_compositor(compositor)
-                        compositor = None
-                        last_graph_hash = None
-                        last_audio_hash = None
-                        continue
-                    license_err = license_graph_violation(graph_data)
-                    if license_err:
-                        log.warning("preview: license policy — %s", license_err.get("detail"))
-                        await websocket.send_text(json.dumps({"error": license_err}))
-                        await release_compositor(compositor)
-                        compositor = None
-                        last_graph_hash = None
-                        last_audio_hash = None
-                        continue
-                    try:
-                        job = RenderJob.model_validate(graph_data)
-                    except Exception as exc:
-                        log.warning("preview: invalid graph — %s", exc)
-                        await websocket.send_text(json.dumps({"error": str(exc)}))
-                        continue
-
-                    unknown_types = _unknown_clip_types(job)
-                    if unknown_types:
-                        err = f"unknown clip type(s): {', '.join(sorted(set(unknown_types)))}"
-                        log.warning("preview: %s", err)
-                        await websocket.send_text(json.dumps({"error": err}))
-                        await release_compositor(compositor)
-                        compositor = None
-                        last_graph_hash = None
-                        last_audio_hash = None
-                        continue
+                    job = admission.job
 
                     preview_w, preview_h = preview_dimensions(
                         job.width,

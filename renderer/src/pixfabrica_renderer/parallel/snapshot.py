@@ -12,7 +12,7 @@ from pixfabrica_core.audio.bus import AudioTimeline
 from pixfabrica_core.clips import JobInfo, RenderJob, VisualClip
 from pixfabrica_core.composition.effect_registry import register_effect
 from pixfabrica_core.composition.registry import register_clip_type, register_setting_type
-from pixfabrica_core.composition.unknown import UnknownClip, UnknownEffect, UnknownProjectSetting
+from pixfabrica_core.composition.unknown import find_unknown_plugins
 from pixfabrica_core.errors import RenderError, RenderErrorCode
 from pixfabrica_core.plugins.discovery import discover_plugins
 from pixfabrica_core.prepare_diagnostics import PrepareWarning
@@ -115,24 +115,10 @@ def _dump_track(track: Any) -> dict:
 
 def validate_render_plugins(job: RenderJob) -> None:
     """Raise RenderError(UNKNOWN_PLUGIN) if any clips, effects, or settings are unrecognised."""
-    if isinstance(job.theme, UnknownProjectSetting):
-        raise RenderError(RenderErrorCode.UNKNOWN_PLUGIN, {"clip_type": job.theme.raw_setting_type})
-    if isinstance(job.typography_setting, UnknownProjectSetting):
-        raise RenderError(
-            RenderErrorCode.UNKNOWN_PLUGIN, {"clip_type": job.typography_setting.raw_setting_type}
-        )
-    for track in job.tracks:
-        for fx in track.effects:
-            if isinstance(fx, UnknownEffect):
-                raise RenderError(
-                    RenderErrorCode.UNKNOWN_PLUGIN, {"effect_type": fx.raw_effect_type}
-                )
-        for clip in track.clips:
-            if isinstance(clip, UnknownClip):
-                raise RenderError(RenderErrorCode.UNKNOWN_PLUGIN, {"clip_type": clip.raw_clip_type})
-            if isinstance(clip, VisualClip):
-                for fx in clip.effects:
-                    if isinstance(fx, UnknownEffect):
-                        raise RenderError(
-                            RenderErrorCode.UNKNOWN_PLUGIN, {"effect_type": fx.raw_effect_type}
-                        )
+    unknowns = find_unknown_plugins(job)
+    if not unknowns:
+        return
+    first = unknowns[0]
+    if first.kind == "effect":
+        raise RenderError(RenderErrorCode.UNKNOWN_PLUGIN, {"effect_type": first.type_id})
+    raise RenderError(RenderErrorCode.UNKNOWN_PLUGIN, {"clip_type": first.type_id})

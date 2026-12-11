@@ -20,10 +20,8 @@ from pixfabrica_api.gallery_scan import (
     scan_gallery,
 )
 from pixfabrica_api.gallery_settings import gallery_publish_enabled, gallery_root
-from pixfabrica_api.gl_policy import validate_graph_gl_policy
-from pixfabrica_api.license_policy import validate_graph_license_policy
+from pixfabrica_api.graph_admission import validate_graph_policies_or_http_error
 from pixfabrica_api.media_settings import media_root, public_base_url
-from pixfabrica_api.project_limits import validate_graph_policy
 
 router = APIRouter(prefix="/gallery", tags=["gallery"])
 
@@ -112,9 +110,7 @@ async def publish_gallery_starter(
     if not isinstance(data, dict):
         raise HTTPException(status_code=400, detail="project must be a JSON object")
 
-    validate_graph_gl_policy(data)
-    validate_graph_license_policy(data)
-    validate_graph_policy(data)
+    validate_graph_policies_or_http_error(data, check_limits=True)
 
     thumb_suffix = Path(thumb.filename or "thumb.webp").suffix.lower()
     if thumb_suffix not in _THUMB_MEDIA_TYPES:

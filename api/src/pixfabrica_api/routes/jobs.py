@@ -11,15 +11,13 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, WebSocket,
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-from pixfabrica_api.gl_policy import validate_graph_gl_policy
+from pixfabrica_api.graph_admission import admit_render_job_or_http_error
 from pixfabrica_api.job_discord_export import (
     DiscordExportTooLargeError,
     discord_export_filename,
     export_discord_video,
 )
 from pixfabrica_api.job_service import JobRecord, JobStatus, job_service
-from pixfabrica_api.license_policy import validate_graph_license_policy
-from pixfabrica_api.project_limits import validate_graph_policy
 from pixfabrica_api.video_transcode import VideoTranscodeError, ffmpeg_available
 
 log = logging.getLogger("pixfabrica.api.jobs")
@@ -66,9 +64,7 @@ async def list_jobs() -> list[JobRecord]:
 
 @router.post("", response_model=CreateJobResponse)
 async def create_job(body: CreateJobRequest) -> CreateJobResponse:
-    validate_graph_policy(body.graph)
-    validate_graph_gl_policy(body.graph)
-    validate_graph_license_policy(body.graph)
+    admit_render_job_or_http_error(body.graph)
     job_id = job_service.create_job(body.graph)
     return CreateJobResponse(job_id=job_id)
 
