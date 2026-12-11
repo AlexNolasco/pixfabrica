@@ -256,7 +256,7 @@ class PreviewClient {
     if (!LIVE_PREVIEW_ENABLED || !this.enabled || this.paused) return
     const state = useProjectStore.getState()
     if (state.apiConnectionStatus !== 'connected') return
-    if (isOverProjectLimits(state.tracks, state.sounds, state.serverConfig)) return
+    if (isOverProjectLimits(state.tracks, state.sounds, state.serverConfig, state.meta)) return
 
     const { graph, t, fps } = buildGraphFromStore()
     const hash = graphHash(graph)

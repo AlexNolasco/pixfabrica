@@ -2,15 +2,13 @@ import { useEffect, useMemo, useRef } from 'react'
 import { useBrokenClipCount } from '@/lib/brokenClips'
 import { useInvalidParamsCount } from '@/lib/invalidClipParams'
 import { isOverProjectLimits } from '@/lib/projectLimits'
-import { clipPreviewClient } from '@/lib/clipPreviewClient'
-import { previewClient, requestPreviewRefresh } from '@/lib/previewClient'
-import { schedulePreviewRefresh } from '@/lib/previewRefresh'
+import { previewCoordinator } from '@/lib/previewCoordinatorInstance'
 import { resetPrepareWarningDiagnostics } from '@/lib/prepareWarningDiagnostics'
 import { useProjectStore } from '@/store/projectStore'
 
 /**
- * Owns the composition preview WebSocket for the whole preview pane lifetime.
- * Paused while clip preview is visible — connection and server compositor stay warm.
+ * Owns the composition preview session for the whole preview pane lifetime.
+ * Paused while clip preview is visible - connection and server compositor stay warm.
  */
 export function useCompositionPreviewSession(paused: boolean): void {
   const meta = useProjectStore((s) => s.meta)
@@ -42,15 +40,18 @@ export function useCompositionPreviewSession(paused: boolean): void {
   const prevGraphFingerprintRef = useRef(graphFingerprint)
   const wasCanConnectRef = useRef(false)
   const pausedRef = useRef(paused)
-  pausedRef.current = paused
 
   useEffect(() => {
-    previewClient.setEnabled(canConnect)
+    pausedRef.current = paused
+  }, [paused])
+
+  useEffect(() => {
+    previewCoordinator.setCompositionEnabled(canConnect)
     if (canConnect && !wasCanConnectRef.current && !pausedRef.current) {
-      requestPreviewRefresh(true)
+      previewCoordinator.requestCompositionRefresh(true)
     }
     wasCanConnectRef.current = canConnect
-    return () => previewClient.setEnabled(false)
+    return () => previewCoordinator.setCompositionEnabled(false)
   }, [canConnect])
 
   useEffect(() => {
@@ -61,59 +62,28 @@ export function useCompositionPreviewSession(paused: boolean): void {
 
   useEffect(() => {
     if (!canConnect) return
-    if (paused) {
-      previewClient.pause()
-      return
-    }
-    const needsReprepareAfterGl = clipPreviewClient.hadGlPreview()
-    let cancelled = false
-    // Ensure clip preview socket is torn down before composition GL resumes.
-    clipPreviewClient.setEnabled(false)
-    void clipPreviewClient.whenIdle().then(() => {
-      if (cancelled) return
-      clipPreviewClient.clearGlPreviewFlag()
-      const needsReprepare =
-        !previewClient.isWarmForCurrentGraph() || needsReprepareAfterGl
-      previewClient.resume(needsReprepare)
-      if (needsReprepare) {
-        previewClient.requestReprepare()
-      } else {
-        requestPreviewRefresh()
-      }
-    })
-    return () => {
-      cancelled = true
-    }
+    return previewCoordinator.setCompositionPaused(paused)
   }, [paused, canConnect])
 
   useEffect(() => {
     if (!canConnect) return
     if (prevGraphFingerprintRef.current === graphFingerprint) return
     prevGraphFingerprintRef.current = graphFingerprint
-
-    if (paused) {
-      previewClient.markGraphStale()
-      return
-    }
-    if (isPlaying) {
-      previewClient.deferGraphRefresh()
-      return
-    }
-    requestPreviewRefresh(true)
+    previewCoordinator.notifyCompositionGraphChanged({ paused, isPlaying })
   }, [paused, canConnect, isPlaying, graphFingerprint])
 
   useEffect(() => {
     if (paused || !canConnect || isPlaying) return
-    schedulePreviewRefresh()
+    previewCoordinator.scheduleCompositionRefresh()
   }, [paused, canConnect, isPlaying, previewTime])
 
   useEffect(() => {
     if (paused) {
-      previewClient.setPlayPump(false)
+      previewCoordinator.setCompositionPlaying(false)
       return
     }
-    previewClient.setPlayPump(isPlaying && canConnect)
-    return () => previewClient.setPlayPump(false)
+    previewCoordinator.setCompositionPlaying(isPlaying && canConnect)
+    return () => previewCoordinator.setCompositionPlaying(false)
   }, [paused, isPlaying, canConnect])
 
   useEffect(() => {
