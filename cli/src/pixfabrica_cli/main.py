@@ -61,27 +61,19 @@ def render(
 ) -> None:
     """Render a graph JSON or portable bundle to video."""
     from pixfabrica_core.catalog import build_catalog_cache
-    from pixfabrica_core.composition.effect_registry import register_effect
-    from pixfabrica_core.composition.registry import register_clip_type, register_setting_type
     from pixfabrica_core.errors import RenderError
     from pixfabrica_core.open_render_job import open_render_job
-    from pixfabrica_core.plugins.discovery import discover_plugins
+    from pixfabrica_core.plugins.runtime import ensure_plugins_loaded
 
     active_locale = locale or _detect_locale()
 
     # ── Plugin discovery ────────────────────────────────────────────────────
-    discovered, failed = discover_plugins()
-    for f in failed:
+    loaded = ensure_plugins_loaded()
+    for f in loaded.failed:
         _console.print(
             f"[yellow]Warning:[/yellow] plugin '{f.package_name}' failed to load: {f.error}"
         )
-    for plugin in discovered:
-        for clip_cls in plugin.clip_types:
-            register_clip_type(clip_cls)
-        for cfg_cls in plugin.project_settings:
-            register_setting_type(cfg_cls)
-        for effect_cls in plugin.effects:
-            register_effect(effect_cls)
+    discovered = list(loaded.discovered)
 
     # ── Cancellation via Ctrl+C ─────────────────────────────────────────────
     cancel = threading.Event()

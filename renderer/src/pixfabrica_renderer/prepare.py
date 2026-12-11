@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import threading
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 from pixfabrica_core.audio.bus import AudioTimeline, align_bus_timeline_to_job
@@ -16,7 +15,7 @@ from pixfabrica_core.clips import JobInfo, PrepareContext, RenderJob
 from pixfabrica_core.composition.config import ThemeContext
 from pixfabrica_core.fonts.skia_resolver import warmup_typography_palette
 from pixfabrica_core.job_assets import run_job_asset_contributor_phase
-from pixfabrica_core.plugins.discovery import discover_plugins
+from pixfabrica_core.plugins.runtime import ensure_plugins_loaded
 from pixfabrica_core.prepare_diagnostics import PrepareDiagnostics
 from pixfabrica_core.project_variables import merge_project_variable_warnings
 from pixfabrica_core.theme.typography import FontPalette
@@ -183,8 +182,7 @@ async def prepare_job_inputs(
     warmup_typography_palette(ji.typography)
 
     if discovered_plugins is None:
-        plugins_path = Path(plugins_dir) if plugins_dir else None
-        discovered_plugins, _ = discover_plugins(plugins_path)
+        discovered_plugins = list(ensure_plugins_loaded(plugins_dir).discovered)
     await run_job_asset_contributor_phase(job, prepare_ctx, discovered_plugins)
 
     return PreparedJobInputs(

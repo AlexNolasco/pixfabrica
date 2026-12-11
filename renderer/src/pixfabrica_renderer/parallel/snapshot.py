@@ -3,18 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict
 
 from pixfabrica_core.audio.bus import AudioTimeline
 from pixfabrica_core.clips import JobInfo, RenderJob, VisualClip
-from pixfabrica_core.composition.effect_registry import register_effect
-from pixfabrica_core.composition.registry import register_clip_type, register_setting_type
 from pixfabrica_core.composition.unknown import find_unknown_plugins
 from pixfabrica_core.errors import RenderError, RenderErrorCode
-from pixfabrica_core.plugins.discovery import discover_plugins
+from pixfabrica_core.plugins.runtime import ensure_plugins_loaded
 from pixfabrica_core.prepare_diagnostics import PrepareWarning
 
 
@@ -65,14 +62,7 @@ def restore_render_snapshot(payload: str, *, plugins_dir: str | None = None) -> 
     Visual prepare and all GPU allocations remain the worker's responsibility.
     """
     snapshot = _Snapshot.model_validate_json(payload)
-    discovered, _failed = discover_plugins(Path(plugins_dir) if plugins_dir else None)
-    for plugin in discovered:
-        for clip_cls in plugin.clip_types:
-            register_clip_type(clip_cls)
-        for setting_cls in plugin.project_settings:
-            register_setting_type(setting_cls)
-        for effect_cls in plugin.effects:
-            register_effect(effect_cls)
+    ensure_plugins_loaded(plugins_dir)
     job = RenderJob.restore_resolved(snapshot.job, warnings=snapshot.variable_warnings)
     validate_render_plugins(job)
     return ResolvedRender(job, snapshot.info, snapshot.audio)
