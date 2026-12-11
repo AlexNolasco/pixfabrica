@@ -32,7 +32,7 @@ def _plugin_config_sets() -> tuple[set[str], set[str]]:
 def rebuild_catalog_cache() -> CatalogCache:
     global _catalog_cache
     disabled, pinned = _plugin_config_sets()
-    discovered, _failed = register_discovered_plugins()
+    discovered, _failed = register_discovered_plugins(force=True)
     _catalog_cache = build_catalog_cache(
         discovered,
         disabled_plugin_ids=disabled,

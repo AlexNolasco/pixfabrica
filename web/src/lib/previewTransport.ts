@@ -1,5 +1,5 @@
 import { isCompositionPreviewActive, isClipIsolatedPreviewActive } from '@/lib/compositionPreview'
-import { clipPreviewClient } from '@/lib/clipPreviewClient'
+import { previewCoordinator } from '@/lib/previewCoordinatorInstance'
 import { commitPreviewTime, getEffectivePreviewTime } from '@/lib/previewClock'
 import { timelineAudioEngine } from '@/lib/timelineAudioEngine'
 import { useProjectStore } from '@/store/projectStore'
@@ -26,20 +26,7 @@ export async function prepareTimelineImport(): Promise<PrepareTimelineImportResu
   }
 
   state.setAppSettings({ clipPreviewMode: 'composition' })
-  clipPreviewClient.setEnabled(false)
-
-  const outcome = await Promise.race([
-    clipPreviewClient.whenIdle().then(() => 'idle' as const),
-    new Promise<'timeout'>((resolve) => {
-      window.setTimeout(() => resolve('timeout'), TIMELINE_IMPORT_IDLE_TIMEOUT_MS)
-    }),
-  ])
-
-  if (outcome === 'timeout') {
-    return { ok: false, reason: 'preview_stop_timeout' }
-  }
-
-  return { ok: true }
+  return previewCoordinator.prepareForImport(TIMELINE_IMPORT_IDLE_TIMEOUT_MS)
 }
 
 /** Switch preview pane to composition when timeline transport takes over. */

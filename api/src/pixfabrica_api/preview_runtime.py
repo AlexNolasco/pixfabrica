@@ -1,25 +1,36 @@
-"""Shared preview compositor lifecycle — GL context thread affinity and teardown."""
+"""Shared preview compositor lifecycle - GL thread affinity, teardown, and PreviewSession."""
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from typing import Any
 
 import skia
 
-from pixfabrica_core.audio.bus import AudioTimeline, align_bus_timeline_to_job
-from pixfabrica_core.audio.preview_prepare import sounds_for_preview_prepare
+from pixfabrica_api.graph_admission import GraphPolicyViolation, admit_render_job
+from pixfabrica_api.server_config import MAX_PREVIEW_LONG_SIDE
+from pixfabrica_core.audio.bus import AudioTimeline
 from pixfabrica_core.audio.timeline_store import TimelineMemoryStore
 from pixfabrica_core.clips import JobInfo, PrepareContext, RenderJob, TimeState
-from pixfabrica_core.composition.track import GLEffectTrack, GLTrack, TrackClip
-from pixfabrica_core.fonts.skia_resolver import warmup_typography_palette
+from pixfabrica_core.composition.track import TrackClip
 from pixfabrica_core.job_effects import tracks_need_gl_context
 from pixfabrica_core.prepare_diagnostics import PrepareDiagnostics
-from pixfabrica_core.preview_invalidation import ReprepareScope, tracks_needing_prepare
+from pixfabrica_core.preview_dims import preview_dimensions
+from pixfabrica_core.preview_invalidation import (
+    ReprepareScope,
+    job_uses_gl_tracks,
+    preview_audio_prepare_hash,
+    resolve_reprepare_scope,
+    tracks_needing_prepare,
+)
 from pixfabrica_core.theme.typography import FontPalette
 from pixfabrica_renderer.compositor import Compositor
+from pixfabrica_renderer.prepare import prepare_job_inputs, scale_typography_for_surface
 
 log = logging.getLogger("pixfabrica.api.preview_runtime")
 
@@ -27,12 +38,8 @@ _gl_executor: ThreadPoolExecutor | None = None
 _gl_ops_lock = asyncio.Lock()
 
 
-def job_uses_gl(job: RenderJob) -> bool:
-    return any(isinstance(track, (GLTrack, GLEffectTrack)) for track in job.tracks)
-
-
 def compositor_uses_gl(compositor: Compositor) -> bool:
-    return compositor._gl_ctx is not None
+    return compositor.uses_gl
 
 
 def _get_gl_executor() -> ThreadPoolExecutor:
@@ -47,7 +54,7 @@ async def release_compositor(compositor: Compositor | None) -> None:
     if compositor is None:
         return
     async with _gl_ops_lock:
-        if compositor_uses_gl(compositor):
+        if compositor.uses_gl:
             loop = asyncio.get_running_loop()
             await loop.run_in_executor(_get_gl_executor(), compositor.release_worker_resources)
         else:
@@ -55,8 +62,8 @@ async def release_compositor(compositor: Compositor | None) -> None:
 
 
 async def release_compositor_gl(compositor: Compositor | None) -> None:
-    """Release only the GL context — keeps prepared Skia tracks alive for narrow reprepare."""
-    if compositor is None or not compositor_uses_gl(compositor):
+    """Release only the GL context - keeps prepared Skia tracks alive for narrow reprepare."""
+    if compositor is None or not compositor.uses_gl:
         return
     loop = asyncio.get_running_loop()
     async with _gl_ops_lock:
@@ -67,7 +74,7 @@ async def release_compositor_gl(compositor: Compositor | None) -> None:
 class PrepareOptions:
     scope: ReprepareScope = ReprepareScope.FULL
     reuse_audio_timeline: AudioTimeline | None = None
-    old_tracks: list | None = None
+    old_tracks: list[TrackClip] | None = None
 
 
 def typography_for_preview_surface(
@@ -78,14 +85,12 @@ def typography_for_preview_surface(
     scale_to_preview: bool,
 ) -> FontPalette:
     """Return typography for a preview surface while preserving full-res snapshots."""
-    if not scale_to_preview:
-        return typography
-    safe_job_h = max(1, int(job_height))
-    safe_preview_h = max(1, int(preview_height))
-    factor = safe_preview_h / safe_job_h
-    if factor == 1.0:
-        return typography
-    return typography.scale(factor)
+    return scale_typography_for_surface(
+        typography,
+        job_height=job_height,
+        surface_height=preview_height,
+        scale_to_surface=scale_to_preview,
+    )
 
 
 async def prepare_compositor(
@@ -101,7 +106,7 @@ async def prepare_compositor(
     """Run prepare() on all tracks; GL context create/use stay on one worker thread."""
     diag = diagnostics if diagnostics is not None else PrepareDiagnostics()
     opts = prepare_options or PrepareOptions()
-    if job_uses_gl(job) or tracks_need_gl_context(job.tracks, for_preview=True):
+    if tracks_need_gl_context(job.tracks, for_preview=True):
         loop = asyncio.get_running_loop()
 
         def run() -> tuple[Compositor, PrepareDiagnostics]:
@@ -141,60 +146,23 @@ async def _prepare_job(
     prepare_options: PrepareOptions | None = None,
 ) -> tuple[Compositor, PrepareDiagnostics]:
     opts = prepare_options or PrepareOptions()
-    from pixfabrica_core.project_variables import merge_project_variable_warnings
-
-    merge_project_variable_warnings(job, diagnostics)
-    warmup_typography_palette(job.typography)
-    preview_typography = typography_for_preview_surface(
-        job.typography,
-        job_height=job.height,
-        preview_height=preview_h,
-        scale_to_preview=scale_typography_to_preview,
-    )
-    preview_job_info = JobInfo(
-        title=job.title,
-        description=job.description,
+    prepared = await prepare_job_inputs(
+        job,
         width=preview_w,
         height=preview_h,
         fps=job.fps,
-        duration=job.duration,
-        locale=job.locale,
-        colors=job.colors,
-        typography=preview_typography,
-        output_width=job.width,
-        output_height=job.height,
+        for_preview=True,
+        scale_typography_to_surface=scale_typography_to_preview,
+        diagnostics=diagnostics,
+        timeline_store=timeline_store,
+        reuse_audio_timeline=opts.reuse_audio_timeline,
     )
 
-    audio_timeline: AudioTimeline | None = opts.reuse_audio_timeline
-    if audio_timeline is None:
-        sounds_prepare_ctx = PrepareContext.from_env(
-            preview_job_info,
-            for_preview=True,
-            diagnostics=diagnostics,
-            timeline_store=timeline_store,
+    if opts.reuse_audio_timeline is not None:
+        log.debug(
+            "preview prepare: reusing audio timeline (%d buses)",
+            len(prepared.audio_timeline),
         )
-        preview_sounds = sounds_for_preview_prepare(job)
-        if preview_sounds:
-            await asyncio.gather(*[s.prepare(sounds_prepare_ctx) for s in preview_sounds])
-
-        total_frames = max(1, int(job.duration * job.fps))
-        audio_timeline = {}
-        for sound in job.sounds:
-            if (
-                not sound.enabled
-                or not sound.bus.strip()
-                or not sound.is_ready
-                or not sound.timeline
-            ):
-                continue
-            audio_timeline[sound.bus] = align_bus_timeline_to_job(
-                sound.timeline,
-                sound_start_seconds=sound.start,
-                job_total_frames=total_frames,
-                fps=job.fps,
-            )
-    else:
-        log.debug("preview prepare: reusing audio timeline (%d buses)", len(audio_timeline))
 
     merged_tracks, tracks_to_prepare = tracks_needing_prepare(
         job,
@@ -202,18 +170,15 @@ async def _prepare_job(
         old_tracks=opts.old_tracks,
     )
 
-    prepare_ctx = PrepareContext.from_env(
-        preview_job_info, audio=audio_timeline, diagnostics=diagnostics
-    )
     if tracks_to_prepare:
         prepare_results = await asyncio.gather(
-            *[track.prepare(prepare_ctx) for track in tracks_to_prepare],
+            *[track.prepare(prepared.prepare_ctx) for track in tracks_to_prepare],
             return_exceptions=True,
         )
         for track, result in zip(tracks_to_prepare, prepare_results, strict=True):
             if isinstance(result, BaseException):
                 log.warning(
-                    "preview prepare: track %s failed — %s",
+                    "preview prepare: track %s failed - %s",
                     getattr(track, "id", type(track).__name__),
                     result,
                 )
@@ -221,7 +186,12 @@ async def _prepare_job(
         log.debug("preview prepare: reusing %d Skia track(s), GL only", len(merged_tracks))
 
     return (
-        Compositor(merged_tracks, preview_job_info, audio=audio_timeline, for_preview=True),
+        Compositor(
+            merged_tracks,
+            prepared.job_info,
+            audio=prepared.audio_timeline,
+            for_preview=True,
+        ),
         diagnostics,
     )
 
@@ -256,7 +226,9 @@ async def prepare_clip_compositor(
     uses_gl = tracks_need_gl_context([track], for_preview=True)
 
     async def build() -> tuple[Compositor, PrepareDiagnostics]:
-        ctx = PrepareContext.from_env(job_info, audio=audio or {}, diagnostics=diag)
+        ctx = PrepareContext.from_env(
+            job_info, audio=audio or {}, for_preview=True, diagnostics=diag
+        )
         await track.prepare(ctx)
         return Compositor([track], job_info, audio=audio, for_preview=True), diag
 
@@ -270,7 +242,208 @@ async def prepare_clip_compositor(
 async def render_preview_frame(compositor: Compositor, t: float, fps: float) -> bytes:
     """Composite one preview frame without blocking the API event loop."""
     loop = asyncio.get_running_loop()
-    if compositor_uses_gl(compositor):
+    if compositor.uses_gl:
         async with _gl_ops_lock:
             return await loop.run_in_executor(_get_gl_executor(), render_frame, compositor, t, fps)
     return await loop.run_in_executor(None, render_frame, compositor, t, fps)
+
+
+def _graph_hash(graph_data: dict[str, Any]) -> str:
+    return hashlib.md5(json.dumps(graph_data, sort_keys=True).encode()).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class PreviewFrameResult:
+    """Rendered RGBA preview frame and optional diagnostics from a prepare pass."""
+
+    width: int
+    height: int
+    rgba: bytes
+    prepare_warnings: PrepareDiagnostics | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PreviewStepResult:
+    """Outcome of a single PreviewSession request (either a frame or a wire error)."""
+
+    frame: PreviewFrameResult | None = None
+    error: GraphPolicyViolation | str | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.frame is not None and self.error is None
+
+
+class PreviewSession:
+    """Owns one connection's live preview compositor, hash caches, and GL teardown."""
+
+    def __init__(self, *, max_preview_long_side: int | None = None) -> None:
+        self._compositor: Compositor | None = None
+        self._last_graph_hash: str | None = None
+        self._last_audio_hash: str | None = None
+        self._preview_w = 0
+        self._preview_h = 0
+        self._timeline_store = TimelineMemoryStore()
+        self._max_preview_long_side = max_preview_long_side
+
+    @property
+    def has_compositor(self) -> bool:
+        return self._compositor is not None
+
+    @property
+    def preview_size(self) -> tuple[int, int]:
+        return (self._preview_w, self._preview_h)
+
+    async def _reset_live_session(self) -> None:
+        await release_compositor(self._compositor)
+        self._compositor = None
+        self._last_graph_hash = None
+        self._last_audio_hash = None
+
+    async def render_full_res(
+        self,
+        *,
+        graph_data: dict[str, Any] | None,
+        t: float,
+        fps: float,
+    ) -> PreviewStepResult:
+        """Render a one-off full-resolution frame and invalidate the live session."""
+        if not graph_data:
+            return PreviewStepResult(error="graph_required")
+
+        admission = admit_render_job(graph_data)
+        if not admission.ok or admission.job is None:
+            return PreviewStepResult(error=admission.ws_error or "invalid graph")
+
+        job = admission.job
+        snap_w, snap_h = int(job.width), int(job.height)
+        snap_compositor: Compositor | None = None
+        try:
+            snap_compositor, _snap_diag = await prepare_compositor(
+                job,
+                snap_w,
+                snap_h,
+                scale_typography_to_preview=False,
+                timeline_store=self._timeline_store,
+            )
+            frame_bytes = await render_preview_frame(snap_compositor, t, fps)
+            return PreviewStepResult(
+                frame=PreviewFrameResult(width=snap_w, height=snap_h, rgba=frame_bytes)
+            )
+        except Exception as exc:
+            log.error("preview: fullRes render error at t=%.3f - %s", t, exc, exc_info=True)
+            return PreviewStepResult(error=str(exc))
+        finally:
+            await release_compositor(snap_compositor)
+            # Full-res prepare/render runs on the shared preview GL thread; the
+            # live session compositor must be rebuilt before the next preview frame.
+            await self._reset_live_session()
+
+    async def render_live(
+        self,
+        *,
+        graph_data: dict[str, Any] | None,
+        t: float,
+        fps: float,
+        force_reprepare: bool = False,
+    ) -> PreviewStepResult:
+        """Render a live preview frame, repreparing only the narrowest affected scope."""
+        prepare_warnings_to_send: PrepareDiagnostics | None = None
+
+        if not graph_data:
+            if self._compositor is None:
+                return PreviewStepResult(error="graph_required")
+        else:
+            gh = _graph_hash(graph_data)
+            graph_changed = gh != self._last_graph_hash
+
+            if graph_changed or force_reprepare:
+                admission = admit_render_job(graph_data)
+                if not admission.ok or admission.job is None:
+                    log.warning("preview: admission rejected - %s", admission.error_detail)
+                    await self._reset_live_session()
+                    return PreviewStepResult(error=admission.ws_error or "invalid graph")
+
+                job = admission.job
+                max_long_side = (
+                    self._max_preview_long_side
+                    if self._max_preview_long_side is not None
+                    else MAX_PREVIEW_LONG_SIDE
+                )
+                self._preview_w, self._preview_h = preview_dimensions(
+                    job.width,
+                    job.height,
+                    max_long_side=max_long_side,
+                )
+
+                audio_h = preview_audio_prepare_hash(graph_data)
+                audio_changed = self._last_audio_hash is None or audio_h != self._last_audio_hash
+                scope = resolve_reprepare_scope(
+                    graph_changed=graph_changed,
+                    force_reprepare=force_reprepare,
+                    audio_hash_changed=audio_changed,
+                    uses_gl=job_uses_gl_tracks(job),
+                )
+
+                reuse_audio: AudioTimeline | None = None
+                old_tracks: list[TrackClip] | None = None
+                if self._compositor is not None:
+                    if scope in (ReprepareScope.SKIP_AUDIO, ReprepareScope.GL_CONTEXT_ONLY):
+                        reuse_audio = self._compositor.audio_timeline
+                    if scope == ReprepareScope.GL_CONTEXT_ONLY:
+                        old_tracks = self._compositor.tracks
+
+                try:
+                    if scope == ReprepareScope.GL_CONTEXT_ONLY:
+                        await release_compositor_gl(self._compositor)
+                    else:
+                        await release_compositor(self._compositor)
+                    log.info(
+                        "preview: reprepare scope=%s audio_changed=%s graph_changed=%s",
+                        scope.value,
+                        audio_changed,
+                        graph_changed,
+                    )
+                    self._compositor, diag = await prepare_compositor(
+                        job,
+                        self._preview_w,
+                        self._preview_h,
+                        scale_typography_to_preview=True,
+                        timeline_store=self._timeline_store,
+                        prepare_options=PrepareOptions(
+                            scope=scope,
+                            reuse_audio_timeline=reuse_audio,
+                            old_tracks=old_tracks,
+                        ),
+                    )
+                    self._last_graph_hash = gh
+                    self._last_audio_hash = audio_h
+                    prepare_warnings_to_send = diag
+                except Exception as exc:
+                    log.error("preview: prepare failed - %s", exc, exc_info=True)
+                    self._compositor = None
+                    self._last_graph_hash = None
+                    self._last_audio_hash = None
+                    return PreviewStepResult(error=f"prepare failed: {exc}")
+
+        if self._compositor is None:
+            return PreviewStepResult(error="graph_required")
+
+        try:
+            frame_bytes = await render_preview_frame(self._compositor, t, fps)
+        except Exception as exc:
+            log.error("preview: render error at t=%.3f - %s", t, exc, exc_info=True)
+            return PreviewStepResult(error=str(exc))
+
+        return PreviewStepResult(
+            frame=PreviewFrameResult(
+                width=self._preview_w,
+                height=self._preview_h,
+                rgba=frame_bytes,
+                prepare_warnings=prepare_warnings_to_send,
+            )
+        )
+
+    async def close(self) -> None:
+        """Release all compositor resources held by this session."""
+        await self._reset_live_session()

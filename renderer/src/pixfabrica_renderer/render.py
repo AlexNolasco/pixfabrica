@@ -23,28 +23,21 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-from pixfabrica_core.audio.bus import (
-    AudioTimeline,
-    align_bus_timeline_to_job,
-)
 from pixfabrica_core.clips import JobInfo, PrepareContext, RenderJob, TimeState
-from pixfabrica_core.composition.config import ThemeContext
 from pixfabrica_core.composition.track import GLEffectTrack, GLTrack
 from pixfabrica_core.errors import RenderError, RenderErrorCode
-from pixfabrica_core.fonts.skia_resolver import warmup_typography_palette
-from pixfabrica_core.job_assets import run_job_asset_contributor_phase
 from pixfabrica_core.job_effects import (
     job_requires_single_process,
     resolve_parallelism,
     tracks_need_gl_context,
 )
-from pixfabrica_core.plugins.discovery import discover_plugins
 from pixfabrica_core.progress import RenderProgress
 from pixfabrica_renderer.audio_mix import mix_sounds
 from pixfabrica_renderer.compositor import Compositor
 from pixfabrica_renderer.gl_probe import gl_available
 from pixfabrica_renderer.parallel import ParallelFrameRunner, ProcessWorkerPool
 from pixfabrica_renderer.parallel.snapshot import encode_render_snapshot, validate_render_plugins
+from pixfabrica_renderer.prepare import prepare_job_inputs
 from pixfabrica_renderer.video import VideoWriter
 
 if TYPE_CHECKING:
@@ -121,63 +114,16 @@ async def render_job(
 
     # ── Prepare phase ────────────────────────────────────────────────────────
 
-    colors = job.colors
-    typography = job.typography
-    if effective_height != job.height:
-        typography = typography.scale(effective_height / job.height)
-
-    bootstrap_ji = JobInfo(
-        title=job.title,
-        description=job.description,
-        width=effective_width,
-        height=effective_height,
-        fps=effective_fps,
-        duration=job.duration,
-        colors=colors,
-        typography=typography,
-        locale=job.locale,
-        output_width=job.width,
-        output_height=job.height,
-    )
-
-    prepare_ctx = PrepareContext.from_env(bootstrap_ji, cancel=cancel)
-
-    if (job.theme is not None and job.theme.enabled) or (
-        job.typography_setting is not None and job.typography_setting.enabled
-    ):
-        theme_ctx = ThemeContext(
+    try:
+        prepared = await prepare_job_inputs(
+            job,
             width=effective_width,
             height=effective_height,
-            temp_dir=prepare_ctx.temp_dir,
-            cache_dir=prepare_ctx.cache_dir,
+            fps=effective_fps,
+            for_preview=False,
+            scale_typography_to_surface=True,
             cancel=cancel,
-        )
-        if job.theme is not None and job.theme.enabled:
-            colors = await job.theme.resolve(theme_ctx)
-        if job.typography_setting is not None and job.typography_setting.enabled:
-            base = await job.typography_setting.resolve(theme_ctx)
-            typography = base.scale(effective_height / job.reference_height)
-
-    ji = JobInfo(
-        title=job.title,
-        description=job.description,
-        width=effective_width,
-        height=effective_height,
-        fps=effective_fps,
-        duration=job.duration,
-        colors=colors,
-        typography=typography,
-        locale=job.locale,
-        output_width=job.width,
-        output_height=job.height,
-    )
-    sounds_prepare_ctx = PrepareContext.from_env(ji, cancel=cancel)
-
-    try:
-        # Sounds prepare first so their resolved timeline is available to
-        # visuals' prepare() (audio-reactive clips precompute per-frame state).
-        await asyncio.gather(
-            *[s.prepare(sounds_prepare_ctx) for s in job.sounds],
+            plugins_dir=plugins_dir,
         )
     except OSError as exc:
         raise RenderError(
@@ -185,30 +131,17 @@ async def render_job(
             {"path": str(exc.filename or ""), "detail": exc.strerror},
         ) from exc
 
+    ji = prepared.job_info
+    audio_timeline = prepared.audio_timeline
+    prepare_ctx = prepared.prepare_ctx
+
     # ── Audio mix ────────────────────────────────────────────────────────────
 
-    audio_timeline: AudioTimeline = {}
-    for s in job.sounds:
-        if not s.enabled or not s.bus.strip() or not s.is_ready or not s.timeline:
-            continue
-        audio_timeline[s.bus] = align_bus_timeline_to_job(
-            s.timeline,
-            sound_start_seconds=s.start,
-            job_total_frames=total_frames,
-            fps=effective_fps,
-        )
-
-    audio_path = mix_sounds(job.sounds, job.duration, sounds_prepare_ctx.temp_dir / "mixed.wav")
+    audio_path = mix_sounds(job.sounds, job.duration, prepare_ctx.temp_dir / "mixed.wav")
 
     workers = _resolve_worker_count()
     use_multi = _should_use_multi(job, total_frames, workers)
     parallelism_effective: Literal["single", "multi"] = "multi" if use_multi else "single"
-
-    prepare_ctx = PrepareContext.from_env(ji, cancel=cancel, audio=audio_timeline)
-    warmup_typography_palette(ji.typography)
-    plugins_path = Path(plugins_dir) if plugins_dir else None
-    discovered_plugins, _ = discover_plugins(plugins_path)
-    await run_job_asset_contributor_phase(job, prepare_ctx, discovered_plugins)
     try:
         # Serial (or multi fallback): parent process owns job.tracks and must
         # prepare them before Compositor touches them.

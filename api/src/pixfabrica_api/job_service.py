@@ -17,14 +17,13 @@ from typing import Any, Literal
 
 from pydantic import BaseModel
 
+from pixfabrica_api.graph_admission import load_render_job_for_execution
 from pixfabrica_api.jobs_settings import (
     GRAPH_FILENAME,
     METADATA_FILENAME,
     VIDEO_FILENAME,
     jobs_root,
 )
-from pixfabrica_api.plugin_registry import ensure_plugins_registered
-from pixfabrica_core.clips import RenderJob
 from pixfabrica_core.errors import RenderError, RenderErrorCode
 from pixfabrica_renderer.render import render_job
 
@@ -186,7 +185,7 @@ class JobService:
         return any(meta.status.value in _ACTIVE for meta in self.list_jobs())
 
     def create_job(self, graph_data: dict[str, Any]) -> str:
-        job = RenderJob.model_validate(graph_data)
+        job = load_render_job_for_execution(graph_data)
         job_id = str(uuid.uuid4())
         job_dir = _job_dir(job_id)
         job_dir.mkdir(parents=True, exist_ok=True)
@@ -291,8 +290,7 @@ class JobService:
             self._broadcast(job_id)
 
             graph_data = json.loads((job_dir / GRAPH_FILENAME).read_text(encoding="utf-8"))
-            job = RenderJob.model_validate(graph_data)
-            ensure_plugins_registered()
+            job = load_render_job_for_execution(graph_data)
 
             async def _render() -> None:
                 async for event in render_job(job, output_path, cancel=cancel):

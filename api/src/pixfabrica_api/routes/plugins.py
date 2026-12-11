@@ -19,7 +19,7 @@ from pydantic import BaseModel
 
 from pixfabrica_api.catalog_cache import rebuild_catalog_cache
 from pixfabrica_core.catalog import catalog_entry_for_clip_class
-from pixfabrica_core.plugins.discovery import discover_plugins
+from pixfabrica_core.plugins.runtime import ensure_plugins_loaded
 
 router = APIRouter(prefix="/plugins", tags=["plugins"])
 
@@ -122,7 +122,7 @@ async def list_plugins() -> list[PluginInfo]:
     disabled_set: set[str] = set(config.get("plugins", {}).get("disabled", []))
     pinned_set: set[str] = set(config.get("plugins", {}).get("pinned", []))
 
-    discovered, _failed = discover_plugins()
+    discovered = ensure_plugins_loaded().discovered
 
     result: list[PluginInfo] = []
     for plugin in discovered:

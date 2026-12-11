@@ -255,6 +255,36 @@ Behavior tests cover snapshot round trips and real serial versus spawned-worker 
 
 ---
 
+## Runtime Seams (Admission, Preparation, Plugins, and Preview)
+
+Four internal seams keep validation, plugin loading, job preparation, and preview coordination localized instead of repeating orchestration across entry points.
+
+### Hosted graph admission (`api/src/pixfabrica_api/graph_admission.py`)
+
+All hosted API entry points cross `graph_admission` rather than manually coordinating policies and deserialization.
+`admit_render_job` enforces one canonical order: ensure plugins are registered, evaluate pure policy checks (timeline/render limits, OpenGL capability, excluded licenses), validate `schema_version`, parse `RenderJob`, and reject unknown clips, effects, or project settings via `pixfabrica_core.composition.unknown.find_unknown_plugins`.
+REST routes (`POST /jobs`, `POST /gallery/publish`, `POST /project-bundles/import`) use the HTTP adapters (`admit_render_job_or_http_error` or `validate_graph_policies_or_http_error` with explicit `check_limits`).
+WebSocket preview (`WS /preview`, `WS /preview/clip`) and compose validation (`compose_graph.py`) consume structured admission results without raising `HTTPException`, and `JobService` uses `load_render_job_for_execution` so plugin registration always precedes `RenderJob` deserialization.
+
+### Shared job-input preparation and `PreviewSession`
+
+`renderer/src/pixfabrica_renderer/prepare.py` exposes `prepare_job_inputs` as the shared setup seam for both full video renders (`render_job`) and live preview (`preview_runtime.py`).
+It resolves enabled `ThemeSetting` and `TypographySetting` plugins, scales typography for the target surface, aligns sound timelines onto named audio buses, warms Skia font caches, and runs `job_asset_contributors`.
+`Compositor` exposes read-only `uses_gl`, `audio_timeline`, and `tracks` properties so API code never accesses private compositor attributes.
+`PreviewSession` in `api/src/pixfabrica_api/preview_runtime.py` owns per-connection graph/audio hash caching, narrow `ReprepareScope` transitions, single-thread OpenGL teardown, and `fullRes` snapshot invalidation, leaving `routes/preview.py` as a thin WebSocket transport adapter.
+
+### Unified runtime plugin registration (`core/src/pixfabrica_core/plugins/runtime.py`)
+
+`ensure_plugins_loaded(plugins_dir=None, *, refresh=False)` is the single runtime seam shared by API, CLI (`pixfabrica render`), renderer preparation, and spawned parallel workers.
+It caches filesystem discovery per plugins directory until `refresh=True` (used by catalog rebuild and plugin refresh routes), idempotently repopulates core clip/setting/effect registries on cache hits, and applies the installed built-in fallback (`pixfabrica_std`, `pixfabrica_std_effects`) uniformly when no workspace `plugins/` directory is present.
+
+### Web preview coordinator (`web/src/lib/previewCoordinator.ts`)
+
+`createPreviewCoordinator` coordinates the composition and isolated-clip WebSocket clients behind an injectable, intent-based interface (`setCompositionPaused`, `notifyCompositionGraphChanged`, `scheduleCompositionRefresh`, `prepareForImport`).
+It hides cross-socket GL handoff (`hadGlPreview` -> close clip socket -> `whenIdle` -> resume/reprepare) and stale-frame play-pump recovery so `PreviewPane` and `useCompositionPreviewSession` stay decoupled from WebSocket transport mechanics and the coordinator logic can be verified directly with `node:test`.
+
+---
+
 ## Audio Bus System
 
 - Audio analyzer clips publish to **named buses** (not wired directly to consumers)

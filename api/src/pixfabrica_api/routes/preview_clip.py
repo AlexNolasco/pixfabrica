@@ -21,6 +21,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from pixfabrica_api.catalog_cache import get_catalog_cache
 from pixfabrica_api.demo_audio import demo_timeline_for_bus
+from pixfabrica_api.graph_admission import clip_preview_policy_violation
 from pixfabrica_api.plugin_registry import ensure_plugins_registered
 from pixfabrica_api.preview_runtime import (
     prepare_clip_compositor,
@@ -37,7 +38,7 @@ from pixfabrica_core.audio.preview_prepare import bus_names_needed_for_clip
 from pixfabrica_core.clips import JobInfo, VisualClip
 from pixfabrica_core.composition.registry import deserialize_clip
 from pixfabrica_core.composition.track import FillLayout, GLTrack, SkiaTrack
-from pixfabrica_core.composition.unknown import UnknownClip
+from pixfabrica_core.composition.unknown import UnknownClip, UnknownEffect
 from pixfabrica_core.fonts.skia_resolver import warmup_typography_palette
 from pixfabrica_core.prepare_diagnostics import (
     PrepareDiagnostics,
@@ -188,6 +189,15 @@ def _build_track(
         raise ValueError(f"unknown clip type: {clip.raw_clip_type or '<missing>'}")
     if not isinstance(clip, VisualClip):
         raise ValueError(f"clip is not visual: {clip_data.get('clip_type')}")
+    unknown_effects = sorted(
+        {
+            fx.raw_effect_type or "<missing effect_type>"
+            for fx in clip.effects
+            if isinstance(fx, UnknownEffect)
+        }
+    )
+    if unknown_effects:
+        raise ValueError(f"unknown effect type(s): {', '.join(unknown_effects)}")
     variable_warnings = apply_project_variables_to_clip(clip, title=title, author=author)
     if track_kind == "gl":
         track_cls = GLTrack
@@ -362,6 +372,17 @@ async def _preview_clip_ws_impl(websocket: WebSocket) -> None:
             fp = _fingerprint(msg, preview_w, preview_h)
             if fp != last_fingerprint:
                 ensure_plugins_registered()
+                track_kind = str(msg.get("track_kind") or "skia")
+                policy_err = clip_preview_policy_violation(track_kind, clip_payload)
+                if policy_err is not None:
+                    if session is not None:
+                        await release_compositor(session.compositor)
+                    session = None
+                    last_fingerprint = None
+                    await _send_preview_text(
+                        websocket, json.dumps({"error": policy_err["detail"]})
+                    )
+                    continue
                 try:
                     if session is not None:
                         await release_compositor(session.compositor)

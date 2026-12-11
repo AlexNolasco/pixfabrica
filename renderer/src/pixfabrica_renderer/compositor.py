@@ -108,6 +108,18 @@ class Compositor:
     def needs_gl(self) -> bool:
         return self._needs_gl
 
+    @property
+    def uses_gl(self) -> bool:
+        return self._gl_ctx is not None
+
+    @property
+    def audio_timeline(self) -> AudioTimeline:
+        return self._audio
+
+    @property
+    def tracks(self) -> list[TrackClip]:
+        return list(self._tracks)
+
     def _ensure_gl_ctx(self) -> GLContext:
         if self._gl_ctx is None:
             self._gl_ctx = GLContext(self._job_info.width, self._job_info.height)

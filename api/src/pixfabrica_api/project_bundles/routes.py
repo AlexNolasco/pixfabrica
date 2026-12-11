@@ -11,8 +11,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from pixfabrica_api.catalog_cache import get_catalog_cache
-from pixfabrica_api.gl_policy import validate_graph_gl_policy
-from pixfabrica_api.license_policy import validate_graph_license_policy
+from pixfabrica_api.graph_admission import validate_graph_policies_or_http_error
 from pixfabrica_api.media_settings import media_root
 from pixfabrica_core.fonts import clear_skia_font_cache, rebuild_font_catalog
 from pixfabrica_core.fonts.manifest import FontManifestError
@@ -89,11 +88,7 @@ async def import_bundle(file: BundleUpload) -> BundleImportResponse:
         rebuild_font_catalog()
     clear_skia_font_cache()
 
-    try:
-        validate_graph_gl_policy(project)
-        validate_graph_license_policy(project)
-    except HTTPException:
-        raise
+    validate_graph_policies_or_http_error(project, check_limits=False)
 
     import_id_from_project = project.pop("import_bundle_id", None)
     if not isinstance(import_id_from_project, str) or not import_id_from_project:

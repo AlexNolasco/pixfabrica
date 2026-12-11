@@ -17,10 +17,7 @@ import {
   previewAspectRatio,
   previewDimensionsFromMeta,
 } from '@/lib/previewDimensions'
-import {
-  clipPreviewClient,
-  type ClipPreviewConnectionStatus,
-} from '@/lib/clipPreviewClient'
+import type { ClipPreviewConnectionStatus } from '@/lib/clipPreviewClient'
 import { setClipPreviewAudioOptions } from '@/lib/clipPreviewAudio'
 import { catalogDetailCacheKey } from '@/lib/catalogDetail'
 import {
@@ -39,11 +36,8 @@ import {
   trackSupportsClipPreview,
 } from '@/lib/clipPreviewMode'
 import { enterClipPreviewFromToggle } from '@/lib/previewTransport'
-import {
-  isPreviewFrameStale,
-  previewClient,
-  type PreviewConnectionStatus,
-} from '@/lib/previewClient'
+import type { PreviewConnectionStatus } from '@/lib/previewClient'
+import { previewCoordinator } from '@/lib/previewCoordinatorInstance'
 import {
   formatLimitViolation,
   getProjectLimitViolations,
@@ -231,8 +225,7 @@ function TimelinePreviewLive() {
 
   const applyWarmCachedFrame = useCallback(() => {
     if (isPlaying) return false
-    if (!previewClient.isWarmForCurrentGraph()) return false
-    const cached = previewClient.getLastFrame()
+    const cached = previewCoordinator.getWarmCompositionFrame()
     if (!cached) return false
     blitFrame(cached.width, cached.height, cached.rgba)
     setFrameMatchesGraph(true)
@@ -263,26 +256,19 @@ function TimelinePreviewLive() {
     }
   }, [applyWarmCachedFrame])
 
-  useEffect(() => previewClient.onStatus(setStatus), [])
+  useEffect(() => previewCoordinator.onCompositionStatus(setStatus), [])
   useEffect(() => {
-    return previewClient.onError((message) => {
+    return previewCoordinator.onCompositionError((message) => {
       appendEventLog('error', `${t('preview_error')}: ${message}`)
       setWaitingFrame(false)
     })
   }, [appendEventLog, t])
 
   useEffect(() => {
-    return previewClient.onFrame(({ width, height, rgba, t: frameT }) => {
-      if (isPreviewFrameStale(frameT)) {
-        if (useProjectStore.getState().isPlaying) {
-          previewClient.requestRefreshAfterStale()
-        }
-        return
-      }
+    return previewCoordinator.onCompositionFrame(({ width, height, rgba }) => {
       blitFrame(width, height, rgba)
       setWaitingFrame(false)
       setFrameMatchesGraph(true)
-      previewClient.notifyFrameDisplayed()
     })
   }, [blitFrame])
 
@@ -329,7 +315,7 @@ function TimelinePreviewLive() {
         return
       }
       try {
-        const frame = await previewClient.requestSnapshot(true)
+        const frame = await previewCoordinator.requestCompositionSnapshot(true)
         await downloadPngFromRgba(frame.width, frame.height, frame.rgba, filename)
         pushToast(t('composition_preview_download_success'))
       } catch {
@@ -525,7 +511,7 @@ function ClipPreviewLive({
 
   useEffect(() => {
     const enabled = apiConnectionStatus === 'connected' && !previewBlocked && !clipDisabled
-    clipPreviewClient.setEnabled(enabled)
+    previewCoordinator.setClipEnabled(enabled)
     if (enabled && clip) {
       flushClipPreviewRefresh(localTRef.current, loopSecondsRef.current)
     } else {
@@ -533,20 +519,20 @@ function ClipPreviewLive({
       setWaitingFrame(false)
       setPlaying(false)
     }
-    return () => clipPreviewClient.setEnabled(false)
+    return () => previewCoordinator.setClipEnabled(false)
   }, [apiConnectionStatus, trackId, clipId, clearFrame, clip, previewBlocked, clipDisabled])
 
-  useEffect(() => clipPreviewClient.onStatus(setStatus), [])
+  useEffect(() => previewCoordinator.onClipStatus(setStatus), [])
 
   useEffect(() => {
-    return clipPreviewClient.onError((message) => {
+    return previewCoordinator.onClipError((message) => {
       appendEventLog('error', `${t('clip_preview_error')}: ${message}`)
       setWaitingFrame(false)
     })
   }, [appendEventLog, t])
 
   useEffect(() => {
-    return clipPreviewClient.onDrawError(({ message, clip_type }) => {
+    return previewCoordinator.onClipDrawError(({ message, clip_type }) => {
       const typeLabel = clip_type
       appendEventLog(
         'warn',
@@ -558,7 +544,7 @@ function ClipPreviewLive({
   }, [appendEventLog, t])
 
   useEffect(() => {
-    return clipPreviewClient.onFrame(({ width, height, rgba }) => {
+    return previewCoordinator.onClipFrame(({ width, height, rgba }) => {
       blitFrame(width, height, rgba)
       setWaitingFrame(false)
     })

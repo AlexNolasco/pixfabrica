@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any, NotRequired, TypedDict, cast
+from typing import Any, NotRequired, TypedDict
 
 from fastapi import HTTPException
 
@@ -44,8 +44,8 @@ def limit_error_payload(
     return payload
 
 
-def _validate_render_limits(graph_data: dict[str, Any]) -> None:
-    """Duration → width → height → fps (inclusive max)."""
+def _render_limit_violation(graph_data: dict[str, Any]) -> LimitErrorPayload | None:
+    """Duration -> width -> height -> fps (inclusive max)."""
     raw_duration = graph_data.get("duration")
     if raw_duration is not None:
         try:
@@ -54,14 +54,11 @@ def _validate_render_limits(graph_data: dict[str, Any]) -> None:
             duration = -1.0
         if duration > MAX_DURATION_S:
             actual = int(math.ceil(duration))
-            raise HTTPException(
-                status_code=422,
-                detail=limit_error_payload(
-                    "limit_duration_exceeded",
-                    max_val=MAX_DURATION_S,
-                    actual=actual,
-                    detail=(f"Project duration is {duration:g}s; max is {MAX_DURATION_S}s"),
-                ),
+            return limit_error_payload(
+                "limit_duration_exceeded",
+                max_val=MAX_DURATION_S,
+                actual=actual,
+                detail=f"Project duration is {duration:g}s; max is {MAX_DURATION_S}s",
             )
 
     raw_width = graph_data.get("width")
@@ -71,14 +68,11 @@ def _validate_render_limits(graph_data: dict[str, Any]) -> None:
         except (TypeError, ValueError):
             width = MAX_WIDTH + 1
         if width > MAX_WIDTH:
-            raise HTTPException(
-                status_code=422,
-                detail=limit_error_payload(
-                    "limit_width_exceeded",
-                    max_val=MAX_WIDTH,
-                    actual=width,
-                    detail=f"Project width is {width}px; max is {MAX_WIDTH}px",
-                ),
+            return limit_error_payload(
+                "limit_width_exceeded",
+                max_val=MAX_WIDTH,
+                actual=width,
+                detail=f"Project width is {width}px; max is {MAX_WIDTH}px",
             )
 
     raw_height = graph_data.get("height")
@@ -88,14 +82,11 @@ def _validate_render_limits(graph_data: dict[str, Any]) -> None:
         except (TypeError, ValueError):
             height = MAX_HEIGHT + 1
         if height > MAX_HEIGHT:
-            raise HTTPException(
-                status_code=422,
-                detail=limit_error_payload(
-                    "limit_height_exceeded",
-                    max_val=MAX_HEIGHT,
-                    actual=height,
-                    detail=f"Project height is {height}px; max is {MAX_HEIGHT}px",
-                ),
+            return limit_error_payload(
+                "limit_height_exceeded",
+                max_val=MAX_HEIGHT,
+                actual=height,
+                detail=f"Project height is {height}px; max is {MAX_HEIGHT}px",
             )
 
     raw_fps = graph_data.get("fps")
@@ -106,38 +97,36 @@ def _validate_render_limits(graph_data: dict[str, Any]) -> None:
             fps = MAX_FPS + 1.0
         if fps > MAX_FPS:
             actual = int(math.ceil(fps))
-            raise HTTPException(
-                status_code=422,
-                detail=limit_error_payload(
-                    "limit_fps_exceeded",
-                    max_val=MAX_FPS,
-                    actual=actual,
-                    detail=f"Project fps is {fps:g}; max is {MAX_FPS}",
-                ),
+            return limit_error_payload(
+                "limit_fps_exceeded",
+                max_val=MAX_FPS,
+                actual=actual,
+                detail=f"Project fps is {fps:g}; max is {MAX_FPS}",
             )
 
+    return None
 
-def validate_graph_policy(graph_data: dict[str, Any]) -> None:
-    """Raise HTTPException when graph exceeds hosted timeline policy."""
-    _validate_render_limits(graph_data)
+
+def graph_policy_violation(graph_data: dict[str, Any]) -> LimitErrorPayload | None:
+    """Return a limit error payload, or None when within hosted timeline policy."""
+    render_err = _render_limit_violation(graph_data)
+    if render_err is not None:
+        return render_err
 
     tracks_raw = graph_data.get("tracks") or []
     sounds_raw = graph_data.get("sounds") or []
     if not isinstance(tracks_raw, list) or not isinstance(sounds_raw, list):
-        return
+        return None
 
     row_count = len(tracks_raw) + len(sounds_raw)
     if row_count > MAX_TRACKS:
-        raise HTTPException(
-            status_code=422,
-            detail=limit_error_payload(
-                "limit_tracks_exceeded",
-                max_val=MAX_TRACKS,
-                actual=row_count,
-                detail=(
-                    f"Graph has {row_count} timeline rows (tracks + audio buses);"
-                    f" max is {MAX_TRACKS}"
-                ),
+        return limit_error_payload(
+            "limit_tracks_exceeded",
+            max_val=MAX_TRACKS,
+            actual=row_count,
+            detail=(
+                f"Graph has {row_count} timeline rows (tracks + audio buses);"
+                f" max is {MAX_TRACKS}"
             ),
         )
 
@@ -149,30 +138,19 @@ def validate_graph_policy(graph_data: dict[str, Any]) -> None:
             continue
         count = len(clips)
         if count > MAX_CLIPS_PER_TRACK:
-            raise HTTPException(
-                status_code=422,
-                detail=limit_error_payload(
-                    "limit_clips_per_track_exceeded",
-                    max_val=MAX_CLIPS_PER_TRACK,
-                    actual=count,
-                    detail=(f"Track index {i} has {count} clips; max is {MAX_CLIPS_PER_TRACK}"),
-                    track_index=i,
-                ),
+            return limit_error_payload(
+                "limit_clips_per_track_exceeded",
+                max_val=MAX_CLIPS_PER_TRACK,
+                actual=count,
+                detail=f"Track index {i} has {count} clips; max is {MAX_CLIPS_PER_TRACK}",
+                track_index=i,
             )
 
-
-def graph_policy_violation(graph_data: dict[str, Any]) -> LimitErrorPayload | None:
-    """Return a limit error payload, or None when within policy."""
-    try:
-        validate_graph_policy(graph_data)
-    except HTTPException as exc:
-        detail = exc.detail
-        if isinstance(detail, dict):
-            return cast(LimitErrorPayload, detail)
-        return limit_error_payload(
-            "limit_policy_violation",
-            max_val=0,
-            actual=0,
-            detail=str(detail),
-        )
     return None
+
+
+def validate_graph_policy(graph_data: dict[str, Any]) -> None:
+    """Raise HTTPException when graph exceeds hosted timeline policy."""
+    violation = graph_policy_violation(graph_data)
+    if violation is not None:
+        raise HTTPException(status_code=422, detail=violation)

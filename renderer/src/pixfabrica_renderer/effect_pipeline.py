@@ -376,6 +376,8 @@ def render_skia_clip_with_effects(
             audio=audio,
             audio_bus_frame=audio_bus_frame,
             for_preview=for_preview,
+            overscan=overscan,
+            offscreen=offscreen,
         )
         return
 
@@ -391,21 +393,25 @@ def render_skia_parent_gl_chain(
     audio: AudioTimeline,
     audio_bus_frame: AudioBusFrame,
     for_preview: bool,
+    overscan: float = 0.0,
+    offscreen: skia.Surface | None = None,
 ) -> None:
     w, h = _iw(bounds), _ih(bounds)
-    local = _local_bounds(bounds)
-    offscreen = _skia_surface(w, h)
-    off_canvas = offscreen.getCanvas()
-    off_canvas.clear(skia.ColorTRANSPARENT)
-    draw_ctx = RenderContext(
-        job=job_info,
-        time=time,
-        bounds=local,
-        canvas=off_canvas,
-        audio_bus_frame=audio_bus_frame,
-        log=_log,
-    )
-    clip.draw(draw_ctx)
+    if offscreen is None:
+        local = _local_bounds(bounds)
+        offscreen = _skia_surface(w, h)
+        off_canvas = offscreen.getCanvas()
+        off_canvas.clear(skia.ColorTRANSPARENT)
+        draw_ctx = RenderContext(
+            job=job_info,
+            time=time,
+            bounds=local,
+            canvas=off_canvas,
+            audio_bus_frame=audio_bus_frame,
+            overscan=overscan,
+            log=_log,
+        )
+        clip.draw(draw_ctx)
 
     bounds_gl = _BoundsGL(gl_ctx, w, h)
     try:
